@@ -137,7 +137,7 @@ jobs:
           git show FETCH_HEAD:run.sh > ../run.sh
           if [[ "$MODE" != build ]]; then
             [[ "$REVISION" =~ ^[0-9a-f]{64}$ ]]
-            for file in measure.sh seal.sh stats.mjs recipient.txt; do
+            for file in measure.sh stats.mjs; do
               git show "FETCH_HEAD:$file" > "../$file"
             done
           fi
@@ -227,8 +227,8 @@ jobs:
           done
           bash ./run.sh '${{ matrix.target }}' clean
 
-      - name: Seal
-        id: seal
+      - name: Prepare results
+        id: results
         if: "!cancelled() && env.MODE != 'build' && steps.measure.outcome != 'skipped'"
         run: |
           exec >/dev/null 2>&1
@@ -238,19 +238,71 @@ jobs:
               GITHUB_*|ACTIONS_*|RUNNER_*) unset "$variable" ;;
             esac
           done
-          bash ./seal.sh '${{ matrix.target }}' "$MODE" '${{ steps.measure.outcome }}' '${{ steps.clean.outcome }}'
-          mv "sealed/${{ matrix.target }}-$MODE.tar.gz.age" "sealed/${{ matrix.target }}-$MODE-${{ github.run_id }}-${{ github.run_attempt }}.tar.gz.age"
+          runtime=./tools/bin/node
+          if [[ '${{ matrix.target }}' = windows ]]; then
+            runtime=./node-v22.11.0-win-x64/node.exe
+          fi
+          "$runtime" stats.mjs '${{ matrix.target }}' "$MODE" '${{ steps.measure.outcome }}' '${{ steps.clean.outcome }}' '${{ github.run_number }}' '${{ github.run_attempt }}'
 
       - name: Save
-        if: "!cancelled() && steps.seal.outcome == 'success'"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          path: sealed/${{ matrix.target }}-${{ env.MODE }}-${{ github.run_id }}-${{ github.run_attempt }}.tar.gz.age
-          archive: false
-          if-no-files-found: error
-          retention-days: 30
+        if: "!cancelled() && steps.results.outcome == 'success'"
+        env:
+          DESTINATION: ${{ secrets.DESTINATION }}
+          KEY: ${{ secrets.RESULT_KEY }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          exec >/dev/null 2>&1
+          set -euo pipefail
+          umask 077
+          test -n "$DESTINATION"
+          test -n "$KEY"
+          auth=$(mktemp -d)
+          clean_auth() {
+            rm -f "$auth/key" "$auth/hosts"
+            rmdir "$auth"
+          }
+          trap clean_auth EXIT
+          case "$RUNNER_OS" in
+            macOS) decode=-D ;;
+            *) decode=-d ;;
+          esac
+          printf '%s' "$KEY" | /usr/bin/base64 "$decode" > "$auth/key"
+          chmod 600 "$auth/key"
+          unset KEY
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$auth/hosts"
+          export GIT_SSH_COMMAND="/usr/bin/ssh -F /dev/null -i '$auth/key' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$auth/hosts'"
+          [[ "$DESTINATION" =~ ^[A-Za-z0-9_-]+/[A-Za-z0-9_-]+$ ]]
+          status=$(curl -sS --max-time 20 -o /dev/null -w '%{http_code}' "https://api.github.com/repos/$DESTINATION")
+          [[ "$status" = 404 ]]
+          [[ "$TARGET" =~ ^(windows|android|arm64|x64)$ ]]
+          [[ "$GITHUB_RUN_NUMBER" =~ ^[0-9]+$ && "$GITHUB_RUN_ATTEMPT" =~ ^[0-9]+$ ]]
+          for file in data/report.md data/summary.json; do
+            [[ -s "$file" && ! -L "$file" ]]
+          done
+          path="runs/$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT"
+          git init -q destination
+          cd destination
+          git remote add origin "git@github.com:$DESTINATION.git"
+          report=$(git hash-object --no-filters -w ../data/report.md)
+          values=$(git hash-object --no-filters -w ../data/summary.json)
+          for retry in 1 2 3 4 5 6; do
+            git fetch -q --no-tags --depth=1 origin refs/heads/main
+            head=$(git rev-parse FETCH_HEAD)
+            git read-tree "$head"
+            for prefix in "$path/" ""; do
+              git update-index --add --cacheinfo "100644,$report,$prefix$TARGET.md"
+              git update-index --add --cacheinfo "100644,$values,$prefix$TARGET.json"
+            done
+            tree=$(git write-tree)
+            commit=$(git -c user.name=ci -c user.email=ci@localhost commit-tree "$tree" -p "$head" -m "$TARGET $path")
+            if git push -q origin "$commit:refs/heads/main"; then
+              exit 0
+            fi
+            sleep "$retry"
+          done
+          exit 1
 
       - name: Check
-        if: "!cancelled() && steps.seal.outcome == 'success'"
+        if: "!cancelled() && steps.results.outcome == 'success'"
         run: |
           test -f complete
