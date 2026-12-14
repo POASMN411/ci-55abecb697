@@ -175,7 +175,7 @@ jobs:
               GITHUB_*|ACTIONS_*|RUNNER_*) unset "$variable" ;;
             esac
           done
-          bash ./run.sh '${{ matrix.target }}' prepare
+          bash ./run.sh '${{ matrix.target }}' prepare > stage.log 2>&1
 
       - name: Build
         if: env.MODE == 'build'
@@ -187,7 +187,7 @@ jobs:
               GITHUB_*|ACTIONS_*|RUNNER_*) unset "$variable" ;;
             esac
           done
-          bash ./run.sh '${{ matrix.target }}' build
+          bash ./run.sh '${{ matrix.target }}' build > stage.log 2>&1
 
       - name: Test
         if: env.MODE == 'build'
@@ -199,7 +199,7 @@ jobs:
               GITHUB_*|ACTIONS_*|RUNNER_*) unset "$variable" ;;
             esac
           done
-          bash ./run.sh '${{ matrix.target }}' test
+          bash ./run.sh '${{ matrix.target }}' test > stage.log 2>&1
 
       - name: Measure
         if: env.MODE != 'build'
@@ -244,8 +244,26 @@ jobs:
           fi
           "$runtime" stats.mjs '${{ matrix.target }}' "$MODE" '${{ steps.measure.outcome }}' '${{ steps.clean.outcome }}' '${{ github.run_number }}' '${{ github.run_attempt }}'
 
+      - name: Diagnostics
+        id: diagnostics
+        if: "failure() && !cancelled() && env.MODE == 'build'"
+        shell: bash
+        run: |
+          exec >/dev/null 2>&1
+          set -euo pipefail
+          [[ -f stage.log && ! -L stage.log ]]
+          mkdir -p data
+          printf '{"run":%s,"attempt":%s}\n' "$GITHUB_RUN_NUMBER" "$GITHUB_RUN_ATTEMPT" > data/summary.json
+          {
+            echo '~~~'
+            awk '/^not ok / {n=32} n>0 {print; n--; next} /[Ee]rror:|[Ff]ailed|^# (tests|pass|fail)|^FAILURE:/ {print}' stage.log |
+              grep -Eiv 'token|credential|password|private.key|authorization:|bearer |https?://|secret|github.com' |
+              cut -c 1-350 | sed -n '1,200p' || true
+            echo '~~~'
+          } > data/report.md
+
       - name: Save
-        if: "!cancelled() && steps.results.outcome == 'success'"
+        if: "!cancelled() && (steps.results.outcome == 'success' || steps.diagnostics.outcome == 'success')"
         env:
           DESTINATION: ${{ secrets.DESTINATION }}
           KEY: ${{ secrets.RESULT_KEY }}
@@ -280,6 +298,9 @@ jobs:
             [[ -s "$file" && ! -L "$file" ]]
           done
           path="runs/$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT"
+          if [[ "$MODE" = build ]]; then
+            path="checks/$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT"
+          fi
           git init -q destination
           cd destination
           git remote add origin "git@github.com:$DESTINATION.git"
@@ -290,6 +311,7 @@ jobs:
             head=$(git rev-parse FETCH_HEAD)
             git read-tree "$head"
             for prefix in "$path/" ""; do
+              if [[ -z "$prefix" && "$MODE" = build ]]; then continue; fi
               git update-index --add --cacheinfo "100644,$report,$prefix$TARGET.md"
               git update-index --add --cacheinfo "100644,$values,$prefix$TARGET.json"
             done
