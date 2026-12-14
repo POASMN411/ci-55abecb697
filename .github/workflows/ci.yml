@@ -7,10 +7,6 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: ci
-  cancel-in-progress: false
-
 jobs:
   check:
     if: >-
@@ -21,15 +17,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - runner: windows-2025
+            target: windows
+          - runner: ubuntu-24.04
+            target: android
           - runner: macos-15
-            arch: arm64
-            sha: 2e89afe6f4e3aa6c7e21c560d8a0453d84807e97850bbb819b998531a22bdfde
+            target: arm64
           - runner: macos-15-intel
-            arch: x64
-            sha: 668d30b9512137b5f5baeef6c1bb4c46efff9a761ba990a034fb6b28b9da2465
-    name: ${{ matrix.arch }}
+            target: x64
+    name: ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
@@ -38,6 +36,7 @@ jobs:
         env:
           SOURCE: ${{ secrets.SOURCE }}
           KEY: ${{ secrets.READ_KEY }}
+          REVISION: ${{ github.event.client_payload.revision }}
         run: |
           exec >/dev/null 2>&1
           set -euo pipefail
@@ -50,50 +49,86 @@ jobs:
             rmdir "$auth"
           }
           trap clean_auth EXIT
-          printf '%s' "$KEY" | /usr/bin/base64 -D > "$auth/key"
+          case "$RUNNER_OS" in
+            macOS) decode=-D ;;
+            *) decode=-d ;;
+          esac
+          printf '%s' "$KEY" | /usr/bin/base64 "$decode" > "$auth/key"
+          chmod 600 "$auth/key"
           unset KEY
           echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$auth/hosts"
-          export GIT_SSH_COMMAND="ssh -F /dev/null -i '$auth/key' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$auth/hosts'"
-          git clone --quiet --no-tags --depth=1 --single-branch --branch main "git@github.com:$SOURCE.git" "$RUNNER_TEMP/src"
-          git -C "$RUNNER_TEMP/src" remote remove origin
+          export GIT_SSH_COMMAND="/usr/bin/ssh -F /dev/null -i '$auth/key' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$auth/hosts'"
+          git init -q src
+          cd src
+          git remote add origin "git@github.com:$SOURCE.git"
+          git fetch -q --no-tags --depth=1 origin refs/heads/ci-inputs
+          git show FETCH_HEAD:run.sh > ../run.sh
+          if [[ "$RUNNER_OS" = Windows ]]; then
+            git show FETCH_HEAD:input > ../input
+            git show FETCH_HEAD:support.tgz > ../support.tgz
+          fi
+          git fetch -q --no-tags --depth=1 origin refs/heads/main
+          commit=$(git rev-parse FETCH_HEAD)
+          if [[ -n "$REVISION" ]]; then
+            [[ "$REVISION" =~ ^[0-9a-f]{64}$ ]]
+            fingerprint() {
+              printf '%s' "$1" | openssl dgst -sha256 -binary | od -An -tx1 | tr -d ' \n'
+            }
+            if [[ "$(fingerprint "$commit")" != "$REVISION" ]]; then
+              git fetch -q --no-tags --depth=64 origin refs/heads/main
+              for commit in $(git rev-list FETCH_HEAD); do
+                if [[ "$(fingerprint "$commit")" = "$REVISION" ]]; then
+                  break
+                fi
+              done
+              [[ "$(fingerprint "$commit")" = "$REVISION" ]]
+            fi
+          fi
+          git remote remove origin
+          git checkout -q --detach "$commit"
 
       - name: Prepare
         id: tools
         run: |
           exec >/dev/null 2>&1
           set -euo pipefail
-          export HOMEBREW_NO_AUTO_UPDATE=1
-          for lib in libsodium openssl@3; do
-            brew list --versions "$lib" || brew install "$lib"
+          for variable in $(compgen -e); do
+            case "$variable" in
+              GITHUB_*|ACTIONS_*|RUNNER_*) unset "$variable" ;;
+            esac
           done
-          cd "$RUNNER_TEMP"
-          curl -fsSL --proto '=https' --retry 2 -o node.tgz 'https://nodejs.org/dist/v22.11.0/node-v22.11.0-darwin-${{ matrix.arch }}.tar.gz'
-          echo '${{ matrix.sha }}  node.tgz' | shasum -a 256 -c -
-          mkdir tools
-          tar -xzf node.tgz --strip-components=1 -C tools
-          echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
-
-      - name: Dependencies
-        run: |
-          exec >/dev/null 2>&1
-          cd "$RUNNER_TEMP/src"
-          env -i HOME="$HOME" PATH="$PATH" TMPDIR="${TMPDIR:-/tmp}" USER="$USER" SHELL=/bin/bash LANG=en_US.UTF-8 CI=true npm ci --no-audit --no-fund
-
-      - name: Test
-        run: |
-          exec >/dev/null 2>&1
-          cd "$RUNNER_TEMP/src"
-          env -i HOME="$HOME" PATH="$PATH" TMPDIR="${TMPDIR:-/tmp}" USER="$USER" SHELL=/bin/bash LANG=en_US.UTF-8 CI=true node scripts/macos/dev.mjs test
+          bash ./run.sh '${{ matrix.target }}' prepare
 
       - name: Build
         run: |
           exec >/dev/null 2>&1
-          cd "$RUNNER_TEMP/src"
-          env -i HOME="$HOME" PATH="$PATH" TMPDIR="${TMPDIR:-/tmp}" USER="$USER" SHELL=/bin/bash LANG=en_US.UTF-8 CI=true node scripts/macos/dev.mjs build
+          set -euo pipefail
+          for variable in $(compgen -e); do
+            case "$variable" in
+              GITHUB_*|ACTIONS_*|RUNNER_*) unset "$variable" ;;
+            esac
+          done
+          bash ./run.sh '${{ matrix.target }}' build
+
+      - name: Test
+        run: |
+          exec >/dev/null 2>&1
+          set -euo pipefail
+          for variable in $(compgen -e); do
+            case "$variable" in
+              GITHUB_*|ACTIONS_*|RUNNER_*) unset "$variable" ;;
+            esac
+          done
+          bash ./run.sh '${{ matrix.target }}' test
 
       - name: Clean
         if: always() && steps.tools.outcome == 'success'
         run: |
           exec >/dev/null 2>&1
-          cd "$RUNNER_TEMP/src"
-          env -i HOME="$HOME" PATH="$PATH" TMPDIR="${TMPDIR:-/tmp}" USER="$USER" SHELL=/bin/bash LANG=en_US.UTF-8 CI=true node scripts/macos/dev.mjs clean
+          set -euo pipefail
+          for variable in $(compgen -e); do
+            case "$variable" in
+              GITHUB_*|ACTIONS_*|RUNNER_*) unset "$variable" ;;
+            esac
+          done
+          bash ./run.sh '${{ matrix.target }}' clean
