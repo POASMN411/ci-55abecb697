@@ -49,7 +49,7 @@ jobs:
             {include: [
               {target:"windows", runner:"windows-2025"},
               {target:"android", runner:"ubuntu-24.04"},
-              {target:"arm64", runner:"macos-15"},
+              {target:"arm64", runner:"macos-26"},
               {target:"x64", runner:"macos-15-intel"}
             ] | map(select(($target == "all" or .target == $target) and
                            ($mode != "cold" or .target != "android")))}')
