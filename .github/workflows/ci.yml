@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  workflow_dispatch:
+  repository_dispatch:
+    types: [build]
+
+permissions: {}
+
+concurrency:
+  group: ci
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            sha: 2e89afe6f4e3aa6c7e21c560d8a0453d84807e97850bbb819b998531a22bdfde
+          - runner: macos-15-intel
+            arch: x64
+            sha: 668d30b9512137b5f5baeef6c1bb4c46efff9a761ba990a034fb6b28b9da2465
+    name: ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch
+        env:
+          SOURCE: ${{ secrets.SOURCE }}
+          KEY: ${{ secrets.READ_KEY }}
+        run: |
+          exec >/dev/null 2>&1
+          set -euo pipefail
+          umask 077
+          test -n "$SOURCE"
+          test -n "$KEY"
+          auth=$(mktemp -d)
+          clean_auth() {
+            rm -f "$auth/key" "$auth/hosts"
+            rmdir "$auth"
+          }
+          trap clean_auth EXIT
+          printf '%s' "$KEY" | /usr/bin/base64 -D > "$auth/key"
+          unset KEY
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$auth/hosts"
+          export GIT_SSH_COMMAND="ssh -F /dev/null -i '$auth/key' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$auth/hosts'"
+          git clone --quiet --no-tags --depth=1 --single-branch --branch main "git@github.com:$SOURCE.git" "$RUNNER_TEMP/src"
+          git -C "$RUNNER_TEMP/src" remote remove origin
+
+      - name: Prepare
+        id: tools
+        run: |
+          exec >/dev/null 2>&1
+          set -euo pipefail
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          for lib in libsodium openssl@3; do
+            brew list --versions "$lib" || brew install "$lib"
+          done
+          cd "$RUNNER_TEMP"
+          curl -fsSL --proto '=https' --retry 2 -o node.tgz 'https://nodejs.org/dist/v22.11.0/node-v22.11.0-darwin-${{ matrix.arch }}.tar.gz'
+          echo '${{ matrix.sha }}  node.tgz' | shasum -a 256 -c -
+          mkdir tools
+          tar -xzf node.tgz --strip-components=1 -C tools
+          echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+
+      - name: Dependencies
+        run: |
+          exec >/dev/null 2>&1
+          cd "$RUNNER_TEMP/src"
+          env -i HOME="$HOME" PATH="$PATH" TMPDIR="${TMPDIR:-/tmp}" USER="$USER" SHELL=/bin/bash LANG=en_US.UTF-8 CI=true npm ci --no-audit --no-fund
+
+      - name: Test
+        run: |
+          exec >/dev/null 2>&1
+          cd "$RUNNER_TEMP/src"
+          env -i HOME="$HOME" PATH="$PATH" TMPDIR="${TMPDIR:-/tmp}" USER="$USER" SHELL=/bin/bash LANG=en_US.UTF-8 CI=true node scripts/macos/dev.mjs test
+
+      - name: Build
+        run: |
+          exec >/dev/null 2>&1
+          cd "$RUNNER_TEMP/src"
+          env -i HOME="$HOME" PATH="$PATH" TMPDIR="${TMPDIR:-/tmp}" USER="$USER" SHELL=/bin/bash LANG=en_US.UTF-8 CI=true node scripts/macos/dev.mjs build
+
+      - name: Clean
+        if: always() && steps.tools.outcome == 'success'
+        run: |
+          exec >/dev/null 2>&1
+          cd "$RUNNER_TEMP/src"
+          env -i HOME="$HOME" PATH="$PATH" TMPDIR="${TMPDIR:-/tmp}" USER="$USER" SHELL=/bin/bash LANG=en_US.UTF-8 CI=true node scripts/macos/dev.mjs clean
