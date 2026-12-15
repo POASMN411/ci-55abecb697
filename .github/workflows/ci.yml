@@ -3,6 +3,10 @@ name: CI
 on:
   workflow_dispatch:
     inputs:
+      revision:
+        description: 'Optional revision fingerprint (blank uses default)'
+        type: string
+        required: false
       mode:
         description: 'build / daily / repeated (40) / compare (previous) / cold (desktop)'
         type: choice
@@ -59,7 +63,7 @@ jobs:
 
       - name: Version
         id: version
-        if: steps.select.outputs.mode != 'build'
+        if: ${{ !inputs.revision && !github.event.client_payload.revision }}
         shell: bash
         env:
           SOURCE: ${{ secrets.SOURCE }}
@@ -108,7 +112,7 @@ jobs:
         env:
           SOURCE: ${{ secrets.SOURCE }}
           KEY: ${{ secrets.READ_KEY }}
-          REVISION: ${{ needs.plan.outputs.revision || github.event.client_payload.revision }}
+          REVISION: ${{ needs.plan.outputs.revision || inputs.revision || github.event.client_payload.revision }}
         run: |
           exec >/dev/null 2>&1
           set -euo pipefail
@@ -145,23 +149,22 @@ jobs:
             git show FETCH_HEAD:input > ../input
             git show FETCH_HEAD:support.tgz > ../support.tgz
           fi
-          git fetch -q --no-tags --depth=2 origin refs/heads/main
-          commit=$(git rev-parse FETCH_HEAD)
-          if [[ -n "$REVISION" ]]; then
-            [[ "$REVISION" =~ ^[0-9a-f]{64}$ ]]
-            fingerprint() {
-              printf '%s' "$1" | openssl dgst -sha256 -binary | od -An -tx1 | tr -d ' \n'
-            }
-            if [[ "$(fingerprint "$commit")" != "$REVISION" ]]; then
-              git fetch -q --no-tags --depth=64 origin refs/heads/main
-              for commit in $(git rev-list FETCH_HEAD); do
-                if [[ "$(fingerprint "$commit")" = "$REVISION" ]]; then
-                  break
-                fi
-              done
-              [[ "$(fingerprint "$commit")" = "$REVISION" ]]
-            fi
-          fi
+          [[ "$REVISION" =~ ^[0-9a-f]{64}$ ]]
+          fingerprint() {
+            printf '%s' "$1" | openssl dgst -sha256 -binary | od -An -tx1 | tr -d ' \n'
+          }
+          matched=
+          for depth in 2 64; do
+            git fetch -q --no-tags --depth="$depth" origin '+refs/heads/*:refs/remotes/origin/*'
+            for candidate in $(git rev-list --remotes=origin); do
+              if [[ "$(fingerprint "$candidate")" = "$REVISION" ]]; then
+                matched=$candidate
+                break 2
+              fi
+            done
+          done
+          [[ -n "$matched" ]]
+          commit=$matched
           git remote remove origin
           git checkout -q --detach "$commit"
 
